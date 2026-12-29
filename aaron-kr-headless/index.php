@@ -2,20 +2,25 @@
 /**
  * Aaron KR Headless Theme — index.php
  *
- * PRODUCTION (lab.aaron.kr):
- *   WP_SITEURL = https://lab.aaron.kr  → REST API, admin, uploads live here
- *   WP_HOME    = https://aaron.kr      → visitors redirected to Next.js
- *   Since HOME ≠ SITEURL: redirect non-system requests to aaron.kr ✓
+ * PRODUCTION (notes.aaron.kr):
+ *   WP_SITEURL = https://notes.aaron.kr → REST API, admin, uploads live here
+ *   Visitors who hit this domain directly get redirected to https://aaron.kr
  *
  * LOCAL DEV (aaronkr.local):
- *   WP_SITEURL = WP_HOME = http://aaronkr.local
- *   Since HOME = SITEURL: show a notice page instead of redirecting ✓
+ *   WP_SITEURL = http://aaronkr.local
+ *   Show a notice page instead of redirecting ✓
  *   WP draft/preview URLs (?preview=true, ?p=ID) still work in both modes ✓
+ *
+ * NOTE: environment is detected from siteurl itself (aaron_kr_is_local_env(),
+ * shared with mu-plugins/aaron-kr-api.php), NOT from comparing WP_HOME vs
+ * WP_SITEURL. That comparison previously broke in production when the two
+ * options were accidentally left equal — this file would then show the
+ * "Local Development" dashboard to real site visitors instead of redirecting
+ * them to aaron.kr. Detecting from siteurl content directly can't regress
+ * that way even if WP_HOME is ever misconfigured again.
  */
 
-$site_url = untrailingslashit( get_option( 'siteurl' ) );
-$home_url = untrailingslashit( get_option( 'home' ) );
-$path     = $_SERVER['REQUEST_URI'] ?? '/';
+$path = $_SERVER['REQUEST_URI'] ?? '/';
 $query    = $_SERVER['QUERY_STRING'] ?? '';
 
 // ── Never intercept these — let WordPress handle them normally ───────────────
@@ -47,13 +52,13 @@ if ( $is_system || $is_preview ) {
 }
 
 // ── PRODUCTION: redirect to Next.js frontend ─────────────────────────────────
-if ( $home_url !== $site_url ) {
+if ( ! aaron_kr_is_local_env() ) {
     // Preserve the path so /about → aaron.kr/about (for future Next.js routes)
-    wp_redirect( $home_url . $path, 301 );
+    wp_redirect( 'https://aaron.kr' . $path, 301 );
     exit;
 }
 
-// ── LOCAL DEV: HOME = SITEURL — show a dashboard notice (no redirect loop) ───
+// ── LOCAL DEV — show a dashboard notice (no redirect loop) ───────────────────
 ?><!DOCTYPE html>
 <html lang="en">
 <head>

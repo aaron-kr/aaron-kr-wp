@@ -39,12 +39,18 @@ add_filter( 'show_admin_bar', '__return_false' );
 
 // ════════════════════════════════════════════════════════════════════════════
 // 2b. HEADLESS PREVIEW URLS
-//     In local dev (WP_HOME = WP_SITEURL), rewrite "View Post" and preview
-//     links to point at the Next.js dev server (localhost:3000) instead of
-//     the WP domain. This lets you click View Post from WP admin and see the
-//     Next.js-rendered version. 404s until that route exists in Next.js.
+//     Rewrite "View Post" and preview links to point at the Next.js frontend
+//     instead of the WP domain, so clicking them from WP admin shows the
+//     actual rendered site.
 //
-//     In production, WP_HOME is already aaron.kr so links go there naturally.
+//     IMPORTANT: this is deliberately NOT based on comparing WP_HOME vs
+//     WP_SITEURL (get_option('home') vs get_option('siteurl')). That
+//     comparison silently falls back to localhost:3000 whenever the two
+//     options happen to match in ANY environment — which is exactly what
+//     was live in production (both were https://notes.aaron.kr), causing
+//     every "View Post" / preview / permalink to point at localhost:3000
+//     for site visitors. Detect environment from the WP siteurl itself
+//     instead, so this can never silently regress to that state again.
 // ════════════════════════════════════════════════════════════════════════════
 
 add_filter( 'preview_post_link', 'aaron_kr_headless_preview_link', 10, 2 );
@@ -52,12 +58,13 @@ add_filter( 'post_link',         'aaron_kr_headless_post_link', 10, 2 );
 add_filter( 'post_type_link',    'aaron_kr_headless_post_link', 10, 2 );
 add_filter( 'page_link',         'aaron_kr_headless_post_link', 10, 2 );
 
-function aaron_kr_frontend_url(): string {
-    // In production WP_HOME differs from WP_SITEURL — use WP_HOME.
-    // In local dev they are the same — use localhost:3000.
-    $home = untrailingslashit( get_option( 'home' ) );
+function aaron_kr_is_local_env(): bool {
     $site = untrailingslashit( get_option( 'siteurl' ) );
-    return ( $home !== $site ) ? $home : 'http://localhost:3000';
+    return (bool) preg_match( '/aaronkr\.local|localhost/i', $site );
+}
+
+function aaron_kr_frontend_url(): string {
+    return aaron_kr_is_local_env() ? 'http://localhost:3000' : 'https://aaron.kr';
 }
 
 function aaron_kr_headless_post_link( string $url, $post ): string {
@@ -66,11 +73,26 @@ function aaron_kr_headless_post_link( string $url, $post ): string {
     return str_replace( $wp_base, $fe_base, $url );
 }
 
+// Preview links for drafts/scheduled/private posts can't be resolved by the
+// Next.js frontend via the normal public REST API (WP hides unpublished
+// content from unauthenticated requests). If AARON_KR_PREVIEW_SECRET is
+// configured, route through Next's /api/preview, which authenticates back
+// to WP with an application password and enables Next Draft Mode. Without
+// a secret configured, fall back to a plain domain swap (correct domain,
+// but the resulting link will still 404 for anything unpublished — better
+// than silently pointing at localhost).
 function aaron_kr_headless_preview_link( string $url, $post ): string {
-    // Preview URL: replace domain but keep query params (?preview=true etc.)
-    // so WP still handles the preview render via index.php passthrough
-    $wp_base = untrailingslashit( get_option( 'siteurl' ) );
     $fe_base = aaron_kr_frontend_url();
+    $secret  = defined( 'AARON_KR_PREVIEW_SECRET' ) ? AARON_KR_PREVIEW_SECRET : '';
+
+    if ( $secret && $post instanceof WP_Post ) {
+        return add_query_arg(
+            [ 'secret' => $secret, 'id' => $post->ID ],
+            untrailingslashit( $fe_base ) . '/api/preview'
+        );
+    }
+
+    $wp_base = untrailingslashit( get_option( 'siteurl' ) );
     return str_replace( $wp_base, $fe_base, $url );
 }
 
@@ -729,3 +751,28 @@ add_action( 'transition_post_status', function ( string $new_status, string $old
         'body'     => [],
     ] );
 }, 10, 3 );
+
+// ════════════════════════════════════════════════════════════════
+// ON-DEMAND REVALIDATION — tell aaron.kr (Next.js, static/ISR) to refresh
+// as soon as content changes, instead of waiting for the 1-hour timer.
+// Needs in wp-config.php:  define( 'AARON_KR_REVALIDATE_SECRET', '...' );
+// (same value as REVALIDATE_SECRET in the Vercel project env vars).
+// Preferred over the deploy hook above: refreshes pages in seconds, no rebuild.
+// ════════════════════════════════════════════════════════════════
+function aaron_kr_ping_revalidate(): void {
+    static $sent = false;                       // once per request, even if many hooks fire
+    if ( $sent || aaron_kr_is_local_env() || ! defined( 'AARON_KR_REVALIDATE_SECRET' ) ) return;
+    $sent = true;
+    wp_remote_post( aaron_kr_frontend_url() . '/api/revalidate?secret=' . rawurlencode( AARON_KR_REVALIDATE_SECRET ), [
+        'blocking' => false,                    // don't slow down the editor
+        'timeout'  => 3,
+    ] );
+}
+add_action( 'transition_post_status', function ( $new, $old, $post ) {
+    if ( wp_is_post_revision( $post ) || wp_is_post_autosave( $post ) ) return;
+    if ( 'publish' === $new || 'publish' === $old ) aaron_kr_ping_revalidate();   // publish, edit, unpublish
+}, 10, 3 );
+add_action( 'save_post', function ( $id, $post ) {
+    if ( 'publish' === $post->post_status && ! wp_is_post_revision( $id ) ) aaron_kr_ping_revalidate();
+}, 10, 2 );
+foreach ( [ 'edited_term', 'created_term', 'delete_term' ] as $_hook ) add_action( $_hook, 'aaron_kr_ping_revalidate' );
